@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Invoice Recon Tool v2</title>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script>
+        if (typeof XLSX === 'undefined') {
+            document.write('<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"><\/script>');
+        }
+    </script>
+
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 40px; background: #f0f2f5; color: #1a202c; }
+        .container { max-width: 650px; margin: auto; background: white; padding: 35px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); border-top: 8px solid #3182ce; }
+        h2 { color: #2c5282; text-align: center; margin-bottom: 5px; }
+        p.subtitle { text-align: center; color: #718096; margin-bottom: 30px; font-size: 0.9em; }
+        
+        .upload-box { border: 2px dashed #e2e8f0; padding: 25px; border-radius: 12px; margin-bottom: 20px; transition: all 0.3s ease; background: #f7fafc; position: relative; }
+        .upload-box:hover { border-color: #3182ce; }
+        .upload-box.done { border-color: #48bb78; background: #f0fff4; }
+        
+        .status-badge { display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 0.75em; font-weight: bold; margin-bottom: 20px; }
+        .ready { background: #c6f6d5; color: #22543d; }
+        .not-ready { background: #fed7d7; color: #822727; }
+
+        label { display: block; font-weight: 700; margin-bottom: 12px; color: #4a5568; }
+        input[type="file"] { width: 100%; font-size: 0.9em; color: #718096; }
+        
+        button { background: #3182ce; color: white; border: none; padding: 18px; border-radius: 10px; cursor: pointer; width: 100%; font-size: 16px; font-weight: bold; margin-top: 15px; box-shadow: 0 4px 6px rgba(49, 130, 206, 0.2); transition: 0.2s; }
+        button:hover { background: #2b6cb0; transform: translateY(-1px); }
+        
+        #feedback { margin-top: 25px; padding: 15px; border-radius: 8px; display: none; text-align: center; font-weight: 600; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Invoice Reconciliation</h2>
+    <p class="subtitle">Match customer requests against system statements</p>
+    
+    <div id="libTag" class="status-badge not-ready">Checking System...</div>
+
+    <div class="upload-box" id="b1">
+        <label>1. Customer "Missing" File (Excel/CSV)</label>
+        <input type="file" id="fCust" accept=".csv, .xlsx" onchange="mark('b1')">
+    </div>
+
+    <div class="upload-box" id="b2">
+        <label>2. System Export File (Excel/CSV)</label>
+        <input type="file" id="fSys" accept=".csv, .xlsx" onchange="mark('b2')">
+    </div>
+
+    <button id="runBtn">Compare & Download Results</button>
+    <div id="feedback"></div>
+</div>
+
+<script>
+    // System Check on Load
+    window.onload = () => {
+        const tag = document.getElementById('libTag');
+        if (typeof XLSX !== 'undefined') {
+            tag.innerText = "SYSTEM READY";
+            tag.className = "status-badge ready";
+        } else {
+            tag.innerText = "SYSTEM ERROR: Library not found";
+            tag.className = "status-badge not-ready";
+        }
+    };
+
+    function mark(id) { document.getElementById(id).classList.add('done'); }
+
+    document.getElementById('runBtn').addEventListener('click', async () => {
+        const cFile = document.getElementById('fCust').files[0];
+        const sFile = document.getElementById('fSys').files[0];
+        const fb = document.getElementById('feedback');
+
+        if (!cFile || !sFile) {
+            alert("Please upload both files first!");
+            return;
+        }
+
+        fb.style.display = "block";
+        fb.style.background = "#ebf8ff";
+        fb.style.color = "#2b6cb0";
+        fb.innerText = "Analyzing data...";
+
+        try {
+            const cData = await parse(cFile);
+            const sData = await parse(sFile);
+
+            // 1. Build System Lookup
+            const sMap = {};
+            sData.forEach(r => {
+                const id = clean(r["Account ID"]);
+                if (id) {
+                    sMap[id] = {
+                        date: r["Statement Latest Date"] ? new Date(r["Statement Latest Date"]) : null,
+                        status: r["Status"] || "ok",
+                        cred: format(r["Credential ID"] || "")
+                    };
+                }
+            });
+
+            // 2. Generate Final List
+            const result = cData.map(r => {
+                const id = clean(r["Account ID (Without Prefix)"] || r["Account ID"]);
+                const reqDate = r["Invoice Date"] ? new Date(r["Invoice Date"]) : null;
+                const match = sMap[id];
+
+                let verdict = "Not Found";
+                let sDate = "N/A";
+                let cred = "N/A";
+                let stat = "N/A";
+
+                if (match) {
+                    cred = match.cred;
+                    stat = match.status;
+                    sDate = (match.date && !isNaN(match.date)) ? match.date.toISOString().split('T')[0] : "No Date";
+                    if (match.date && reqDate) {
+                        verdict = (match.date >= reqDate) ? "✅ Fetched" : "❌ Missing Recent Month";
+                    }
+                }
+
+                return {
+                    "Account ID": id,
+                    "Credential ID": cred,
+                    "Status (ok/off)": stat,
+                    "Customer Date": reqDate ? reqDate.toISOString().split('T')[0] : "N/A",
+                    "System Latest Date": sDate,
+                    "Final Verdict": verdict
+                };
+            });
+
+            // 3. Download
+            const ws = XLSX.utils.json_to_sheet(result);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, "Results");
+            XLSX.writeFile(wb, "Invoice_Recon_Final.xlsx");
+
+            fb.style.background = "#f0fff4";
+            fb.style.color = "#2f855a";
+            fb.innerText = "Done! File Downloaded.";
+
+        } catch (err) {
+            console.error(err);
+            fb.style.background = "#fff5f5";
+            fb.style.color = "#c53030";
+            fb.innerText = "Error reading files. Ensure columns are named correctly.";
+        }
+    });
+
+    function parse(f) {
+        return new Promise(res => {
+            const r = new FileReader();
+            r.onload = e => {
+                const b = XLSX.read(new Uint8Array(e.target.result), { type: 'array', cellDates: true });
+                res(XLSX.utils.sheet_to_json(b.Sheets[b.SheetNames[0]], { defval: "" }));
+            };
+            r.readAsArrayBuffer(f);
+        });
+    }
+
+    function clean(v) { return v ? v.toString().replace('act_', '').trim().toLowerCase() : null; }
+
+    function format(s) {
+        let x = s.toString().replace(/[^a-fA-F0-9]/g, '');
+        return (x.length === 32) ? `${x.slice(0,8)}-${x.slice(8,12)}-${x.slice(12,16)}-${x.slice(16,20)}-${x.slice(20)}` : s;
+    }
+</script>
+
+</body>
+</html>
